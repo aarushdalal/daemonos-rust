@@ -1,0 +1,10 @@
+[package]
+name = "omarchy-trackpad"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+omarchy-core = { workspace = true }
+anyhow.workspace = true
+libc.workspace = true
+zbus.workspace = true

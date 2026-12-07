@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/omarchy-core",
+    "crates/omarchy-gallery",
+    "crates/omarchy-theme",
+    "crates/omarchy-screensaver",
+    "crates/omarchy-trackpad",
+    "crates/omarchy-flow",
+    "crates/omarchy-timemachine",
+    "crates/omarchy-tools",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+omarchy-core = { path = "crates/omarchy-core" }
+anyhow = "1.0"
+base64 = "0.22"
+bytemuck = { version = "1.21", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.0"
+libc = "0.2"
+rayon = "1.10"
+rkyv = { version = "0.8", features = ["bytecheck"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+toml = "0.8"
+zbus = { version = "5.5", features = ["blocking-api"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
