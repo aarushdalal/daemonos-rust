@@ -1,7 +1,10 @@
 use anyhow::Result;
-use omarchy_core::io::{atomic_write_str, pid_is_alive, stat_sig, FileLock, StatSig};
+use omarchy_core::io::{atomic_write_bytes, atomic_write_str, pid_is_alive, stat_sig, FileLock, StatSig};
 use omarchy_core::ipc::send_notification;
 use omarchy_core::paths;
+use rayon::prelude::*;
+use rkyv::util::AlignedVec;
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -12,34 +15,54 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
-use crate::index::{find_preview, find_wallpaper, is_image_ext, GalleryIndex};
+use crate::index::{find_preview, find_wallpaper, is_image_ext, GalleryIndexCache};
 use crate::menu_images::{run_menu_images, MenuImagesArgs};
 use crate::thumbs::{queue_jobs, thumb_cache_dir, thumb_path_for};
 
 const DEFAULT_CACHE_TTL_SECS: u64 = 21600;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Archive, RkyvDeserialize, RkyvSerialize, Debug, Clone, PartialEq)]
 struct SwitcherStamp {
     sigs: SwitcherSigs,
-    selected: String,
     entries: Vec<CachedEntry>,
-    info: serde_json::Value,
+    slug_links: Vec<(String, String)>,
+    group_links: Vec<(String, String)>,
+    rows_tsv: String,
+    thumb_jobs: Vec<(String, String)>,
+    total_wallpapers: usize,
+    group_count: usize,
+    group_wallpapers: usize,
+    info_json: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Archive, RkyvDeserialize, RkyvSerialize, Debug, Clone, PartialEq)]
 struct SwitcherSigs {
     mode: String,
     group: String,
-    names: Option<StatSig>,
-    groups: Option<StatSig>,
-    library: Option<StatSig>,
-    user_themes: Option<StatSig>,
-    stock: Option<StatSig>,
+    names: (i128, u64),
+    groups: (i128, u64),
+    library: (i128, u64),
+    user_themes: (i128, u64),
+    stock: (i128, u64),
     thumb_cache: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Archive, RkyvDeserialize, RkyvSerialize, Debug, Clone, PartialEq)]
 struct CachedEntry(String, String, String, String, String);
+
+fn sig_tuple(p: &Path) -> (i128, u64) {
+    stat_sig(p).map(|s| (s.mtime_ns, s.size)).unwrap_or((-1, 0))
+}
+
+fn read_aligned(path: &Path) -> Option<AlignedVec<16>> {
+    let mut f = File::open(path).ok()?;
+    let cap = f.metadata().ok().map(|m| m.len() as usize).unwrap_or(0);
+    let mut tmp = Vec::with_capacity(cap);
+    f.read_to_end(&mut tmp).ok()?;
+    let mut buf = AlignedVec::<16>::with_capacity(tmp.len());
+    buf.extend_from_slice(&tmp);
+    Some(buf)
+}
 
 fn cache_ttl_secs() -> u64 {
     std::env::var("OMARCHY_GALLERY_CACHE_TTL")
@@ -65,53 +88,50 @@ fn sanitize_label(label: &str) -> String {
         .replace('\n', " ")
 }
 
-fn refresh_cached_rows(
-    entries: &[CachedEntry],
-    thumb_jobs_file: &Path,
-    tsv_file: &Path,
-    ttl_secs: u64,
-) -> Result<()> {
-    if tsv_file.is_file() && thumb_jobs_file.is_file() {
-        if let Ok(meta) = fs::metadata(tsv_file) {
-            if let Ok(mtime) = meta.modified() {
-                if let Ok(age) = SystemTime::now().duration_since(mtime) {
-                    if age.as_secs() < ttl_secs {
-                        if let Ok(jobs_raw) = fs::read_to_string(thumb_jobs_file) {
-                            if jobs_raw.trim() == "[]" {
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+fn build_rows_and_jobs(entries: &[CachedEntry]) -> (String, Vec<(String, String)>) {
     let mut tsv_lines = Vec::with_capacity(entries.len());
-    let mut thumb_jobs: Vec<[String; 2]> = Vec::new();
+    let mut thumb_jobs: Vec<(String, String)> = Vec::new();
     for CachedEntry(link_str, resolved_bg, v5_thumb, fallback_thumb, pal) in entries {
         let thumb = if !v5_thumb.is_empty() && Path::new(v5_thumb).is_file() {
             v5_thumb.as_str()
         } else {
             if !resolved_bg.is_empty() && !v5_thumb.is_empty() {
-                thumb_jobs.push([resolved_bg.clone(), v5_thumb.clone()]);
+                thumb_jobs.push((resolved_bg.clone(), v5_thumb.clone()));
             }
             fallback_thumb.as_str()
         };
         tsv_lines.push(format!("{link_str}\t{thumb}\t{pal}"));
     }
-
     let new_tsv = if tsv_lines.is_empty() {
         String::new()
     } else {
         tsv_lines.join("\n") + "\n"
     };
-    let existing = fs::read_to_string(tsv_file).ok();
-    if existing.as_deref() != Some(&new_tsv) {
-        atomic_write_str(tsv_file, &new_tsv)?;
+    (new_tsv, thumb_jobs)
+}
+
+fn cache_is_fresh(tsv_file: &Path, ttl_secs: u64) -> bool {
+    let Ok(meta) = fs::metadata(tsv_file) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(mtime)
+        .is_ok_and(|age| age.as_secs() < ttl_secs)
+}
+
+fn find_theme_folder(slug: &str, user_themes: &Path, stock: &Path) -> Option<PathBuf> {
+    let u = user_themes.join(slug);
+    if u.is_dir() {
+        return Some(u);
     }
-    atomic_write_str(thumb_jobs_file, &serde_json::to_string(&thumb_jobs)?)?;
-    Ok(())
+    let s = stock.join(slug);
+    if s.is_dir() {
+        return Some(s);
+    }
+    None
 }
 
 fn collect_theme_folders(
@@ -122,11 +142,10 @@ fn collect_theme_folders(
     let mut map = BTreeMap::new();
     for base in [stock, user_themes] {
         if let Ok(entries) = fs::read_dir(base) {
-            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            dirs.sort();
-            for p in dirs {
-                if p.is_dir() {
-                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or_else(|_| p.is_dir()) {
+                    if let Some(name) = entry.file_name().to_str() {
                         if !hidden.contains(name) {
                             map.insert(name.to_string(), p);
                         }
@@ -136,6 +155,54 @@ fn collect_theme_folders(
         }
     }
     map
+}
+
+fn count_visible_theme_dirs(
+    stock: &Path,
+    user_themes: &Path,
+    hidden: &HashSet<String>,
+) -> (usize, Vec<String>) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut all_names: Vec<String> = Vec::new();
+    for base in [user_themes, stock] {
+        if let Ok(entries) = fs::read_dir(base) {
+            for entry in entries.flatten() {
+                let ft_dir = entry.file_type().map(|t| t.is_dir() || t.is_symlink()).unwrap_or(false);
+                if !ft_dir {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    if !hidden.contains(name) && seen.insert(name.to_string()) {
+                        all_names.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (all_names.len(), all_names)
+}
+
+fn resolve_selected_from_archived(
+    archived: &ArchivedSwitcherStamp,
+    mode: &str,
+    current: &str,
+    current_group: &str,
+) -> String {
+    if mode == "groups" && !current_group.is_empty() {
+        for pair in archived.group_links.iter() {
+            if pair.0.as_str() == current_group {
+                return pair.1.as_str().to_string();
+            }
+        }
+    }
+    if !current.is_empty() {
+        for pair in archived.slug_links.iter() {
+            if pair.0.as_str() == current {
+                return pair.1.as_str().to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 pub fn run_theme_switcher(
@@ -152,142 +219,158 @@ pub fn run_theme_switcher(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    let idx = GalleryIndex::load_cached()?;
+    let idx = GalleryIndexCache::load()?;
     let current_group = if !group_arg.is_empty() {
         group_arg.to_string()
     } else {
         idx.group_for(&current).to_string()
     };
 
-    let cache = paths::omarchy_cache_dir()
-        .join("theme-selector-v5")
-        .join(format!("{mode}-{}", short_sha256_12(&current_group)));
+    // Share one cache across all active groups for `groups` and `switcher` modes.
+    let (cache_subdir, cache_group_sig) = match mode {
+        "groups" => ("groups".to_string(), String::new()),
+        "switcher" => ("switcher".to_string(), String::new()),
+        _ => (
+            format!("{mode}-{}", short_sha256_12(&current_group)),
+            current_group.clone(),
+        ),
+    };
+    let cache_root = paths::omarchy_cache_dir().join("theme-selector-v5");
+    let cache = cache_root.join(&cache_subdir);
     fs::create_dir_all(&cache)?;
     let thumb_cache = thumb_cache_dir();
 
-    let stamp_file = cache.join(".cache-stamp.json");
+    let stamp_rkyv = cache.join(".cache-stamp.rkyv");
     let metadata_file = cache.join(".selector-info.json");
     let tsv_file = cache.join(".rows.tsv");
     let thumb_jobs_file = cache.join(".thumb-jobs.json");
 
-    let current_sigs = SwitcherSigs {
-        mode: mode.to_string(),
-        group: current_group.clone(),
-        names: stat_sig(&config.join("theme-names.json")),
-        groups: stat_sig(&config.join("theme-groups.json")),
-        library: stat_sig(&config.join("wallpaper-library.json")),
-        user_themes: stat_sig(&user_themes),
-        stock: stat_sig(&stock),
-        thumb_cache: thumb_cache.to_string_lossy().into_owned(),
-    };
+    let names_sig = sig_tuple(&config.join("theme-names.json"));
+    let groups_sig = sig_tuple(&config.join("theme-groups.json"));
+    let lib_sig = sig_tuple(&config.join("wallpaper-library.json"));
+    let user_sig = sig_tuple(&user_themes);
+    let stock_sig = sig_tuple(&stock);
+    let thumb_cache_str = thumb_cache.to_string_lossy().into_owned();
 
-    if stamp_file.is_file() && metadata_file.is_file() && tsv_file.is_file() {
-        if let Ok(raw) = fs::read_to_string(&stamp_file) {
-            if let Ok(cached) = serde_json::from_str::<SwitcherStamp>(&raw) {
-                if cached.sigs == current_sigs {
-                    let cards_obj = cached
-                        .info
-                        .get("cards")
-                        .and_then(|v| v.as_object())
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut selected = String::new();
-                    if mode == "groups" && !current_group.is_empty() {
-                        let members: HashSet<&str> = cached
-                            .info
-                            .get("groups")
-                            .and_then(|g| g.get(&current_group))
-                            .and_then(|arr| arr.as_array())
-                            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                            .unwrap_or_default();
-                        for (k, v) in &cards_obj {
-                            if let Some(slug) = v.as_str() {
-                                if slug == current || members.contains(slug) {
-                                    selected = k.clone();
-                                    break;
-                                }
-                            }
+    if let Some(bytes) = read_aligned(&stamp_rkyv) {
+        if let Ok(archived) = rkyv::access::<ArchivedSwitcherStamp, rkyv::rancor::Error>(&bytes) {
+            let s = &archived.sigs;
+            if s.mode.as_str() == mode
+                && s.group.as_str() == cache_group_sig
+                && s.names.0 == names_sig.0
+                && s.names.1 == names_sig.1
+                && s.groups.0 == groups_sig.0
+                && s.groups.1 == groups_sig.1
+                && s.library.0 == lib_sig.0
+                && s.library.1 == lib_sig.1
+                && s.user_themes.0 == user_sig.0
+                && s.user_themes.1 == user_sig.1
+                && s.stock.0 == stock_sig.0
+                && s.stock.1 == stock_sig.1
+                && s.thumb_cache.as_str() == thumb_cache_str
+                && metadata_file.is_file()
+                && tsv_file.is_file()
+            {
+                let selected =
+                    resolve_selected_from_archived(archived, mode, &current, &current_group);
+                let ttl = cache_ttl_secs();
+                let mut rows_tsv = archived.rows_tsv.as_str().to_string();
+                let mut jobs_pairs: Vec<(String, String)> = archived
+                    .thumb_jobs
+                    .iter()
+                    .map(|p| (p.0.as_str().to_string(), p.1.as_str().to_string()))
+                    .collect();
+
+                if !jobs_pairs.is_empty() || !cache_is_fresh(&tsv_file, ttl) {
+                    if let Ok(entries) =
+                        rkyv::deserialize::<Vec<CachedEntry>, rkyv::rancor::Error>(
+                            &archived.entries,
+                        )
+                    {
+                        let (new_tsv, new_jobs) = build_rows_and_jobs(&entries);
+                        if new_tsv != rows_tsv {
+                            let _ = atomic_write_str(&tsv_file, &new_tsv);
                         }
+                        rows_tsv = new_tsv;
+                        jobs_pairs = new_jobs;
+                        let jobs_json: Vec<[&str; 2]> = jobs_pairs
+                            .iter()
+                            .map(|(a, b)| [a.as_str(), b.as_str()])
+                            .collect();
+                        let _ = atomic_write_str(
+                            &thumb_jobs_file,
+                            &serde_json::to_string(&jobs_json).unwrap_or_else(|_| "[]".into()),
+                        );
                     }
-                    if selected.is_empty() && !current.is_empty() {
-                        for (k, v) in &cards_obj {
-                            if v.as_str() == Some(current.as_str()) {
-                                selected = k.clone();
-                                break;
-                            }
-                        }
+                }
+
+                // Keep .selector-info.json group field current when sharing groups/switcher cache.
+                if mode != "themes" {
+                    let summary = serde_json::json!({
+                        "total_wallpapers": archived.total_wallpapers.to_native() as usize,
+                        "group_count": archived.group_count.to_native() as usize,
+                        "mode": mode,
+                        "group": current_group,
+                        "group_wallpapers": archived.group_wallpapers.to_native() as usize,
+                    });
+                    let next_summary = serde_json::to_string(&summary)? + "\n";
+                    if fs::read_to_string(&metadata_file).ok().as_deref() != Some(&next_summary) {
+                        let _ = atomic_write_str(&metadata_file, &next_summary);
                     }
-                    let _ = refresh_cached_rows(
-                        &cached.entries,
-                        &thumb_jobs_file,
-                        &tsv_file,
-                        cache_ttl_secs(),
-                    );
-                    if prepare_only {
-                        println!("{}", serde_json::to_string(&cached.info)?);
-                        return Ok(None);
-                    }
-                    if cached.entries.is_empty() {
-                        return Ok(None);
-                    }
-                    let chosen = run_menu_images(MenuImagesArgs {
-                        selected,
-                        show_labels: true,
-                        filterable: true,
-                        lazy_thumbnails: true,
-                        preload,
-                        dirs: vec![cache.to_string_lossy().into_owned()],
-                        ..Default::default()
-                    })?;
-                    if let Some(ch) = chosen {
-                        if let Some(slug) = cards_obj.get(&ch).and_then(|v| v.as_str()) {
-                            return Ok(Some(slug.to_string()));
-                        }
-                    }
+                }
+
+                if prepare_only {
+                    println!("{}", archived.info_json.as_str());
                     return Ok(None);
                 }
+                if rows_tsv.is_empty() {
+                    return Ok(None);
+                }
+
+                let chosen = run_menu_images(MenuImagesArgs {
+                    selected,
+                    show_labels: true,
+                    filterable: true,
+                    lazy_thumbnails: true,
+                    preload,
+                    dirs: vec![cache.to_string_lossy().into_owned()],
+                    precomputed_rows: Some(rows_tsv),
+                    precomputed_jobs: Some(jobs_pairs),
+                    ..Default::default()
+                })?;
+                if let Some(ch) = chosen {
+                    for pair in archived.slug_links.iter() {
+                        if pair.1.as_str() == ch {
+                            return Ok(Some(pair.0.as_str().to_string()));
+                        }
+                    }
+                }
+                return Ok(None);
             }
         }
     }
 
+    // Cold cache miss path: touch ONLY the minimum folders required by `mode`.
     let hidden = idx.hidden_defaults(&stock);
-    let folder_map = collect_theme_folders(&stock, &user_themes, &hidden);
-    let total_wallpapers_count = folder_map.len();
-
-    let mut group_set: HashSet<String> = HashSet::new();
-    for slug in folder_map.keys() {
-        let g = idx.group_for(slug);
-        if !g.is_empty() {
-            group_set.insert(g.to_string());
-        }
-    }
-    let mut all_group_names: Vec<String> = group_set.into_iter().collect();
-    all_group_names.sort_by_key(|a| a.to_lowercase());
-
-    let mut cards: Vec<(String, String, String)> = Vec::new();
-    let mut folders: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut images: HashMap<String, PathBuf> = HashMap::new();
-    let mut thumbnails: HashMap<String, PathBuf> = HashMap::new();
+    let mut candidate_folders: Vec<(String, PathBuf, String, String)> = Vec::new();
     let mut buckets: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut resolved_total_count = total_wallpapers_count;
+    let mut all_group_names: Vec<String>;
+    let resolved_total_count: usize;
 
     if mode == "themes" {
         let target_group = &current_group;
         let mut slugs: Vec<String> = if !target_group.is_empty() {
-            folder_map
-                .keys()
-                .filter(|s| idx.group_for(s) == target_group.as_str())
-                .cloned()
+            idx.group_slugs(target_group)
+                .into_iter()
+                .filter(|s| !hidden.contains(s))
                 .collect()
-        } else if !current.is_empty()
-            && folder_map.contains_key(&current)
-            && idx.group_for(&current).is_empty()
-        {
+        } else if !current.is_empty() && !hidden.contains(&current) && idx.group_for(&current).is_empty() {
             vec![current.clone()]
         } else {
             Vec::new()
         };
-        let first_slug = idx.first.get(target_group).map(|s| s.as_str());
+
+        let first_slug = idx.first_for_group(target_group);
         slugs.sort_by(|a, b| {
             let a_first = first_slug == Some(a.as_str());
             let b_first = first_slug == Some(b.as_str());
@@ -303,66 +386,57 @@ pub fn run_theme_switcher(
 
         let mut valid_slugs = Vec::new();
         for s in slugs {
-            if let Some(f) = folder_map.get(&s) {
-                if let Some(img) = find_wallpaper(f) {
-                    let title = idx.title_for_slug(&s);
-                    let prev = find_preview(f).unwrap_or_else(|| img.clone());
-                    folders.insert(s.clone(), f.clone());
-                    images.insert(s.clone(), img);
-                    thumbnails.insert(s.clone(), prev);
-                    cards.push((title, s.clone(), target_group.clone()));
-                    valid_slugs.push(s);
-                }
+            if let Some(folder) = find_theme_folder(&s, &user_themes, &stock) {
+                candidate_folders.push((idx.title_for_slug(&s), folder, s.clone(), target_group.clone()));
+                valid_slugs.push(s);
             }
         }
         buckets.insert(target_group.clone(), valid_slugs);
+        let all_groups = idx.all_groups_map();
+        all_group_names = all_groups.keys().cloned().collect();
+        let (total_dirs, _) = count_visible_theme_dirs(&stock, &user_themes, &hidden);
+        resolved_total_count = total_dirs;
     } else if mode == "groups" {
-        let mut group_slugs_map: HashMap<String, Vec<String>> = HashMap::new();
-        for s in folder_map.keys() {
-            let g = idx.group_for(s);
-            if !g.is_empty() {
-                group_slugs_map
-                    .entry(g.to_string())
-                    .or_default()
-                    .push(s.clone());
-            }
-        }
+        let (total_dirs, all_names) = count_visible_theme_dirs(&stock, &user_themes, &hidden);
+        resolved_total_count = total_dirs;
+        let existing_set: HashSet<&str> = all_names.iter().map(String::as_str).collect();
+        let all_groups = idx.all_groups_map();
+        all_group_names = all_groups.keys().cloned().collect();
+        all_group_names.sort_by_key(|a| a.to_lowercase());
+
         for g in &all_group_names {
-            let Some(slugs) = group_slugs_map.get(g) else {
+            let Some(slugs) = all_groups.get(g) else {
                 continue;
             };
-            if slugs.is_empty() {
+            let mut present: Vec<String> = slugs
+                .iter()
+                .filter(|s| existing_set.contains(s.as_str()))
+                .cloned()
+                .collect();
+            if present.is_empty() {
                 continue;
             }
-            let first_slug = idx.first.get(g).filter(|fs| folder_map.contains_key(*fs));
-            let cover = first_slug.cloned().or_else(|| {
-                let mut sorted = slugs.clone();
-                sorted.sort();
-                sorted
-                    .into_iter()
-                    .find(|s| folder_map.contains_key(s))
+            let first_slug = idx.first_for_group(g).filter(|fs| existing_set.contains(*fs));
+            let cover = first_slug.map(str::to_string).or_else(|| {
+                present.sort();
+                present.first().cloned()
             });
             if let Some(cover_slug) = cover {
-                if let Some(cf) = folder_map.get(&cover_slug) {
-                    if let Some(img) = find_wallpaper(cf) {
-                        let prev = find_preview(cf).unwrap_or_else(|| img.clone());
-                        folders.insert(cover_slug.clone(), cf.clone());
-                        images.insert(cover_slug.clone(), img);
-                        thumbnails.insert(cover_slug.clone(), prev);
-                        cards.push((
-                            format!("{g} ({})", slugs.len()),
-                            cover_slug,
-                            g.clone(),
-                        ));
-                        buckets.insert(g.clone(), slugs.clone());
-                    }
+                if let Some(cf) = find_theme_folder(&cover_slug, &user_themes, &stock) {
+                    candidate_folders.push((
+                        format!("{g} ({})", present.len()),
+                        cf,
+                        cover_slug,
+                        g.clone(),
+                    ));
+                    buckets.insert(g.clone(), present);
                 }
             }
         }
-        let mut ungrouped: Vec<String> = folder_map
-            .keys()
-            .filter(|s| idx.group_for(s).is_empty())
-            .cloned()
+
+        let mut ungrouped: Vec<String> = all_names
+            .into_iter()
+            .filter(|s| !idx.contains_assignment(s) || idx.group_for(s).is_empty())
             .collect();
         ungrouped.sort_by(|a, b| {
             idx.title_for_slug(a)
@@ -371,55 +445,82 @@ pub fn run_theme_switcher(
                 .then_with(|| a.cmp(b))
         });
         for s in ungrouped {
-            if let Some(uf) = folder_map.get(&s) {
-                if let Some(img) = find_wallpaper(uf) {
-                    let title = idx.title_for_slug(&s);
-                    let prev = find_preview(uf).unwrap_or_else(|| img.clone());
-                    folders.insert(s.clone(), uf.clone());
-                    images.insert(s.clone(), img);
-                    thumbnails.insert(s.clone(), prev);
-                    cards.push((title, s.clone(), String::new()));
-                    buckets.entry(String::new()).or_default().push(s);
-                }
+            if let Some(uf) = find_theme_folder(&s, &user_themes, &stock) {
+                candidate_folders.push((idx.title_for_slug(&s), uf, s, String::new()));
             }
         }
     } else {
-        for (s, f) in &folder_map {
-            if let Some(img) = find_wallpaper(f).or_else(|| find_wallpaper(&stock.join(s))) {
-                let prev = find_preview(f)
-                    .or_else(|| find_preview(&stock.join(s)))
-                    .unwrap_or_else(|| img.clone());
-                folders.insert(s.clone(), f.clone());
-                images.insert(s.clone(), img);
-                thumbnails.insert(s.clone(), prev);
+        // switcher (all themes)
+        let folder_map = collect_theme_folders(&stock, &user_themes, &hidden);
+        resolved_total_count = folder_map.len();
+        let mut group_set: HashSet<String> = HashSet::new();
+        for s in folder_map.keys() {
+            let g = idx.group_for(s);
+            if !g.is_empty() {
+                group_set.insert(g.to_string());
             }
         }
-        let mut slugs: Vec<String> = images.keys().cloned().collect();
-        buckets = idx.members(slugs.clone());
+        all_group_names = group_set.into_iter().collect();
+        all_group_names.sort_by_key(|a| a.to_lowercase());
+
+        let mut slugs: Vec<String> = folder_map.keys().cloned().collect();
+        for slug in &slugs {
+            let g = idx.group_for(slug).to_string();
+            buckets.entry(g).or_default().push(slug.clone());
+        }
         slugs.sort_by(|a, b| {
             idx.title_for_slug(a)
                 .to_lowercase()
                 .cmp(&idx.title_for_slug(b).to_lowercase())
                 .then_with(|| a.cmp(b))
         });
-        for s in &slugs {
-            cards.push((idx.title_for_slug(s), s.clone(), current_group.clone()));
+        for s in slugs {
+            if let Some(f) = folder_map.get(&s) {
+                candidate_folders.push((idx.title_for_slug(&s), f.clone(), s, current_group.clone()));
+            }
         }
-        resolved_total_count = slugs.len();
     }
+
+    // Resolve wallpaper + v5 thumb paths in parallel; only probe fallback preview.<ext> if v5 thumb is missing.
+    let resolved_items: Vec<(String, String, String, PathBuf, PathBuf, String, String)> =
+        candidate_folders
+            .par_iter()
+            .filter_map(|(raw_label, folder, slug, group)| {
+                let img = find_wallpaper(folder).or_else(|| find_wallpaper(&stock.join(slug)))?;
+                let (resolved_bg, v5_thumb) = thumb_path_for(&img, &thumb_cache);
+                let prev = if !v5_thumb.is_empty() && Path::new(&v5_thumb).is_file() {
+                    img.clone()
+                } else {
+                    find_preview(folder)
+                        .or_else(|| find_preview(&stock.join(slug)))
+                        .unwrap_or_else(|| img.clone())
+                };
+                Some((
+                    raw_label.clone(),
+                    slug.clone(),
+                    group.clone(),
+                    img,
+                    prev,
+                    resolved_bg,
+                    v5_thumb,
+                ))
+            })
+            .collect();
 
     let mut mapping: BTreeMap<String, String> = BTreeMap::new();
     let mut keep: HashSet<String> = HashSet::new();
     let mut selected = String::new();
-    let mut thumbnails_map: HashMap<String, (PathBuf, PathBuf)> = HashMap::new();
     let mut seen_stems: HashSet<String> = HashSet::new();
+    let mut themes_list: Vec<String> = Vec::with_capacity(resolved_items.len());
+    let mut symlink_work: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut resolved_cards: Vec<(String, String, String, String, String, String)> =
+        Vec::with_capacity(resolved_items.len());
+    let mut group_links: Vec<(String, String)> = Vec::new();
+    let mut slug_links: Vec<(String, String)> = Vec::with_capacity(resolved_items.len());
 
-    for (raw_label, slug, group) in &cards {
-        let Some(image) = images.get(slug) else {
-            continue;
-        };
-        let thumb = thumbnails.get(slug).unwrap_or(image);
-        let mut label = sanitize_label(raw_label);
+    for (raw_label, slug, group, image, fallback_thumb, resolved_bg, v5_thumb) in resolved_items {
+        themes_list.push(slug.clone());
+        let mut label = sanitize_label(&raw_label);
         if seen_stems.contains(&label) {
             label = format!("{label} — {slug}");
         }
@@ -431,31 +532,55 @@ pub fn run_theme_switcher(
             .unwrap_or_default();
         let file_name = format!("{label}{ext}");
         let link = cache.join(&file_name);
-        keep.insert(file_name.clone());
+        keep.insert(file_name);
 
         let needs_link = match fs::read_link(&link) {
-            Ok(target) => target != *image,
+            Ok(target) => target != image,
             Err(_) => true,
         };
         if needs_link {
-            let tmp = cache.join(format!(".{file_name}.{}", std::process::id()));
-            let _ = fs::remove_file(&tmp);
-            symlink(image, &tmp)?;
-            fs::rename(&tmp, &link)?;
+            symlink_work.push((image, link.clone()));
         }
 
         let link_str = link.to_string_lossy().into_owned();
         mapping.insert(link_str.clone(), slug.clone());
-        thumbnails_map.insert(link_str.clone(), (image.clone(), thumb.clone()));
-        if slug == &current || (mode == "groups" && !group.is_empty() && group == &current_group) {
-            selected = link_str;
+        slug_links.push((slug.clone(), link_str.clone()));
+        if mode == "groups" && !group.is_empty() {
+            group_links.push((group.clone(), link_str.clone()));
         }
+        if slug == current || (mode == "groups" && !group.is_empty() && group == current_group) {
+            selected = link_str.clone();
+        }
+        resolved_cards.push((
+            link_str,
+            slug,
+            resolved_bg,
+            v5_thumb,
+            fallback_thumb.to_string_lossy().into_owned(),
+            String::new(),
+        ));
+    }
+
+    if !symlink_work.is_empty() {
+        let pid = std::process::id();
+        symlink_work.par_iter().enumerate().for_each(|(i, (src, dst))| {
+            if let Some(name) = dst.file_name().and_then(|s| s.to_str()) {
+                let tmp = dst.with_file_name(format!(".{name}.{pid}.{i}"));
+                let _ = fs::remove_file(&tmp);
+                if symlink(src, &tmp).is_ok() {
+                    let _ = fs::rename(&tmp, dst);
+                }
+            }
+        });
     }
 
     if let Ok(entries) = fs::read_dir(&cache) {
         for e in entries.flatten() {
             let p = e.path();
-            if p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            if p.symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                     if !keep.contains(name) {
                         let _ = fs::remove_file(&p);
@@ -465,7 +590,8 @@ pub fn run_theme_switcher(
         }
     }
 
-    let themes_sorted: Vec<String> = folders.keys().cloned().collect();
+    themes_list.sort();
+    themes_list.dedup();
     let non_empty_groups: BTreeMap<String, Vec<String>> = buckets
         .into_iter()
         .filter(|(g, _)| !g.is_empty())
@@ -476,10 +602,10 @@ pub fn run_theme_switcher(
         "group_count": all_group_names.len(),
         "mode": mode,
         "group": current_group,
-        "group_wallpapers": cards.len(),
+        "group_wallpapers": resolved_cards.len(),
     });
     let info = serde_json::json!({
-        "themes": themes_sorted,
+        "themes": themes_list,
         "directory": cache.to_string_lossy(),
         "mode": mode,
         "group": current_group,
@@ -487,43 +613,59 @@ pub fn run_theme_switcher(
         "groups": non_empty_groups,
         "total_wallpapers": resolved_total_count,
         "group_count": all_group_names.len(),
-        "group_wallpapers": cards.len(),
+        "group_wallpapers": resolved_cards.len(),
     });
     atomic_write_str(&metadata_file, &(serde_json::to_string(&summary)? + "\n"))?;
 
-    let mut keys: Vec<String> = mapping.keys().cloned().collect();
-    keys.sort_by_key(|a| a.to_lowercase());
-    let mut cached_entries = Vec::with_capacity(keys.len());
-    for k in keys {
-        let slug = &mapping[&k];
-        let pal = idx
-            .wallpapers
-            .get(slug)
-            .filter(|m| !m.accent.is_empty())
-            .map(|m| format!("{},{},{}", m.accent, m.background, m.foreground))
-            .unwrap_or_default();
-        let (orig_img, fallback_thumb) = &thumbnails_map[&k];
-        let (resolved_bg, v5_thumb) = thumb_path_for(orig_img, &thumb_cache);
+    resolved_cards.sort_by_key(|c| c.0.to_lowercase());
+    let mut cached_entries = Vec::with_capacity(resolved_cards.len());
+    for (link_str, slug, resolved_bg, v5_thumb, fallback_thumb, _) in resolved_cards {
+        let pal = idx.palette_for(&slug);
         cached_entries.push(CachedEntry(
-            k,
+            link_str,
             resolved_bg,
             v5_thumb,
-            fallback_thumb.to_string_lossy().into_owned(),
+            fallback_thumb,
             pal,
         ));
     }
 
-    refresh_cached_rows(&cached_entries, &thumb_jobs_file, &tsv_file, cache_ttl_secs())?;
+    let (rows_tsv, thumb_jobs) = build_rows_and_jobs(&cached_entries);
+    atomic_write_str(&tsv_file, &rows_tsv)?;
+    let jobs_json: Vec<[&str; 2]> = thumb_jobs
+        .iter()
+        .map(|(a, b)| [a.as_str(), b.as_str()])
+        .collect();
+    atomic_write_str(&thumb_jobs_file, &serde_json::to_string(&jobs_json)?)?;
+
+    let info_json = serde_json::to_string(&info)?;
     let stamp = SwitcherStamp {
-        sigs: current_sigs,
-        selected: selected.clone(),
+        sigs: SwitcherSigs {
+            mode: mode.to_string(),
+            group: cache_group_sig,
+            names: names_sig,
+            groups: groups_sig,
+            library: lib_sig,
+            user_themes: user_sig,
+            stock: stock_sig,
+            thumb_cache: thumb_cache_str,
+        },
         entries: cached_entries,
-        info: info.clone(),
+        slug_links,
+        group_links,
+        rows_tsv: rows_tsv.clone(),
+        thumb_jobs: thumb_jobs.clone(),
+        total_wallpapers: resolved_total_count,
+        group_count: all_group_names.len(),
+        group_wallpapers: mapping.len(),
+        info_json: info_json.clone(),
     };
-    atomic_write_str(&stamp_file, &serde_json::to_string(&stamp)?)?;
+    if let Ok(encoded) = rkyv::to_bytes::<rkyv::rancor::Error>(&stamp) {
+        let _ = atomic_write_bytes(&stamp_rkyv, &encoded, None);
+    }
 
     if prepare_only {
-        println!("{}", serde_json::to_string(&info)?);
+        println!("{info_json}");
         return Ok(None);
     }
     if mapping.is_empty() {
@@ -537,6 +679,8 @@ pub fn run_theme_switcher(
         lazy_thumbnails: true,
         preload,
         dirs: vec![cache.to_string_lossy().into_owned()],
+        precomputed_rows: Some(rows_tsv),
+        precomputed_jobs: Some(thumb_jobs),
         ..Default::default()
     })?;
     if let Some(ch) = chosen {
@@ -612,7 +756,7 @@ pub fn run_theme_picker(raw_args: &[String]) -> Result<()> {
         }
     };
 
-    let idx = GalleryIndex::load_cached()?;
+    let idx = GalleryIndexCache::load()?;
     let slug = idx.resolve_name(&choice).unwrap_or(choice);
     let status = Command::new("omarchy")
         .args(["theme", "set", &slug])
@@ -644,7 +788,7 @@ pub fn run_bg_switcher(all_mode: bool, prepare_only: bool) -> Result<Option<Stri
 
     let stock = paths::omarchy_path().join("themes");
     let user_themes = config.join("themes");
-    let idx = GalleryIndex::load_cached()?;
+    let idx = GalleryIndexCache::load()?;
     let hidden = idx.hidden_defaults(if stock.is_dir() {
         &stock
     } else {
@@ -679,10 +823,9 @@ pub fn run_bg_switcher(all_mode: bool, prepare_only: bool) -> Result<Option<Stri
         }
     } else {
         let mut group_slugs: Vec<String> = idx
-            .assignments
-            .iter()
-            .filter(|(s, g)| g.as_str() == current_group && !hidden.contains(s.as_str()))
-            .map(|(s, _)| s.clone())
+            .group_slugs(&current_group)
+            .into_iter()
+            .filter(|s| !hidden.contains(s))
             .collect();
         group_slugs.sort();
         for s in group_slugs {
@@ -875,10 +1018,10 @@ pub fn run_theme_list() -> Result<()> {
     let config = paths::omarchy_config_dir();
     let stock = paths::omarchy_path().join("themes");
     let user = config.join("themes");
-    let idx = GalleryIndex::load_cached()?;
+    let idx = GalleryIndexCache::load()?;
     let hidden = idx.hidden_defaults(&stock);
-    let folders = collect_theme_folders(&stock, &user, &hidden);
-    let mut labels: Vec<String> = folders.keys().map(|s| idx.display_name(s)).collect();
+    let (_, names) = count_visible_theme_dirs(&stock, &user, &hidden);
+    let mut labels: Vec<String> = names.iter().map(|s| idx.display_name(s)).collect();
     labels.sort_by_key(|a| a.to_lowercase());
     for label in labels {
         println!("{label}");
@@ -890,20 +1033,24 @@ pub fn run_prewarm(limit: Option<usize>) -> Result<()> {
     let config = paths::omarchy_config_dir();
     let stock = paths::omarchy_path().join("themes");
     let user = config.join("themes");
-    let idx = GalleryIndex::load_cached()?;
+    let idx = GalleryIndexCache::load()?;
     let hidden = idx.hidden_defaults(&stock);
     let folders = collect_theme_folders(&stock, &user, &hidden);
     let cache = thumb_cache_dir();
 
-    let mut jobs: Vec<(String, String)> = Vec::new();
-    for f in folders.values() {
-        if let Some(wp) = find_wallpaper(f) {
+    let folder_vals: Vec<&PathBuf> = folders.values().collect();
+    let mut jobs: Vec<(String, String)> = folder_vals
+        .par_iter()
+        .filter_map(|f| {
+            let wp = find_wallpaper(f)?;
             let (resolved, dst) = thumb_path_for(&wp, &cache);
             if !dst.is_empty() && !Path::new(&dst).is_file() {
-                jobs.push((resolved, dst));
+                Some((resolved, dst))
+            } else {
+                None
             }
-        }
-    }
+        })
+        .collect();
     if let Some(max) = limit {
         jobs.truncate(max);
     }

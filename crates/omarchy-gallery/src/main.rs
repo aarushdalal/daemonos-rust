@@ -7,7 +7,7 @@ mod thumbs;
 use anyhow::Result;
 use std::path::Path;
 
-use crate::index::GalleryIndex;
+use crate::index::GalleryIndexCache;
 use crate::menu_images::{run_menu_images, MenuImagesArgs};
 use crate::switcher::{
     run_bg_switcher, run_experimental_wallpaper_picker, run_prewarm, run_theme_list,
@@ -141,7 +141,7 @@ fn dispatch(cmd: &str, args: &[String]) -> Result<i32> {
         }
         "resolve-name" => {
             let val = args.first().map(|s| s.as_str()).unwrap_or("");
-            let idx = GalleryIndex::load_cached()?;
+            let idx = GalleryIndexCache::load()?;
             println!("{}", idx.resolve_name(val)?);
             Ok(0)
         }
@@ -193,7 +193,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::index::GalleryIndex;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 

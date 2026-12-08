@@ -3,6 +3,7 @@ use base64::Engine;
 use omarchy_core::io::{atomic_write_str, wait_for_file_inotify};
 use omarchy_core::ipc::qs_ipc_call;
 use omarchy_core::paths;
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -26,6 +27,8 @@ pub struct MenuImagesArgs {
     pub worker: bool,
     pub delay_ms: u64,
     pub dirs: Vec<String>,
+    pub precomputed_rows: Option<String>,
+    pub precomputed_jobs: Option<Vec<(String, String)>>,
 }
 
 fn scan_dirs(dirs: &[String]) -> Vec<PathBuf> {
@@ -73,6 +76,10 @@ pub fn build_rows(dirs: &[String], selected: &str) -> (String, String, Vec<(Stri
                 if let Some(ref w) = wanted {
                     for line in content.lines() {
                         if let Some(first) = line.split('\t').next() {
+                            if first == selected {
+                                selected_path = first.to_string();
+                                break;
+                            }
                             if let Ok(canon) = fs::canonicalize(first) {
                                 if &canon == w {
                                     selected_path = first.to_string();
@@ -104,25 +111,31 @@ pub fn build_rows(dirs: &[String], selected: &str) -> (String, String, Vec<(Stri
         None
     };
 
-    let mut rows = Vec::new();
+    let scanned = scan_dirs(dirs);
+    let computed: Vec<(String, String, String)> = scanned
+        .par_iter()
+        .map(|path| {
+            let (resolved, thumb) = thumb_path_for(path, &cache);
+            let thumb_exists = !thumb.is_empty() && Path::new(&thumb).is_file();
+            let orig = path.to_string_lossy().into_owned();
+            let target = if thumb_exists { thumb.clone() } else { orig.clone() };
+            (orig, resolved, if thumb_exists { String::new() } else { thumb } + "\0" + &target)
+        })
+        .collect();
+
+    let mut rows = Vec::with_capacity(computed.len());
     let mut jobs = Vec::new();
     let mut selected_path = String::new();
 
-    for path in scan_dirs(dirs) {
-        let (resolved, thumb) = thumb_path_for(&path, &cache);
-        let thumb_exists = !thumb.is_empty() && Path::new(&thumb).is_file();
-        if !thumb_exists && !thumb.is_empty() {
-            jobs.push((resolved.clone(), thumb.clone()));
+    for (orig, resolved, packed) in computed {
+        let (pending_thumb, target) = packed.split_once('\0').unwrap_or(("", ""));
+        if !pending_thumb.is_empty() {
+            jobs.push((resolved.clone(), pending_thumb.to_string()));
         }
-        let target = if thumb_exists {
-            thumb
-        } else {
-            path.to_string_lossy().into_owned()
-        };
-        rows.push(format!("{}\t{}", path.display(), target));
+        rows.push(format!("{orig}\t{target}"));
         if let Some(ref w) = wanted {
-            if Path::new(&resolved) == w.as_path() {
-                selected_path = path.to_string_lossy().into_owned();
+            if selected_path.is_empty() && (orig == selected || Path::new(&resolved) == w.as_path()) {
+                selected_path = orig;
             }
         }
     }
@@ -147,7 +160,15 @@ pub fn run_menu_images(args: MenuImagesArgs) -> Result<Option<String>> {
         bail!("At least one image directory is required");
     }
 
-    let (rows, selected, jobs) = build_rows(&dirs, &args.selected);
+    let (rows, selected, jobs) = if let Some(pre_rows) = args.precomputed_rows {
+        (
+            pre_rows,
+            args.selected.clone(),
+            args.precomputed_jobs.unwrap_or_default(),
+        )
+    } else {
+        build_rows(&dirs, &args.selected)
+    };
     if args.rows_only {
         print!("{rows}");
         if !rows.is_empty() && !rows.ends_with('\n') {
